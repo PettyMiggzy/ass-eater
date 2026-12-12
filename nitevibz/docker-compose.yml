@@ -1,0 +1,54 @@
+# Local dev services. On the production VPS run the same two images with real
+# secrets, bound to 127.0.0.1 only, behind your reverse proxy.
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: nitevibz
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-nitevibz_dev_password}
+      POSTGRES_DB: nitevibz
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - ./docker-data/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nitevibz -d nitevibz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  minio:
+    image: minio/minio:latest
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-nitevibz_minio}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-nitevibz_minio_dev_secret}
+    ports:
+      - "127.0.0.1:9000:9000"   # S3 API
+      - "127.0.0.1:9001:9001"   # web console
+    volumes:
+      - ./docker-data/minio:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # One-shot: creates the media bucket and keeps it PRIVATE. Media is only ever
+  # served through signed URLs the app issues after checking unlock status.
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 $${MINIO_ROOT_USER} $${MINIO_ROOT_PASSWORD} &&
+      mc mb --ignore-existing local/${S3_BUCKET:-nitevibz-media} &&
+      mc anonymous set none local/${S3_BUCKET:-nitevibz-media}
+      "
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-nitevibz_minio}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-nitevibz_minio_dev_secret}

@@ -1,0 +1,386 @@
+// NiteVibz schema.
+//
+// Money model, read this before changing anything:
+//  - Viewers hold `creditBalance` (off-chain credits). 1 USD/USDC = 10 credits,
+//    so 1 credit = 10 cents exactly (see src/lib/credits.ts). Bonus credits in a
+//    package (e.g. $25 -> 260) are a platform cost, not creator money.
+//  - When a viewer spends credits on a creator (chat, PPV, tip) the spend is split
+//    into platformFeeCredits + creatorNetCredits. The creator's net is converted
+//    to cents and added to `creatorEarningsCents`, which is what payouts draw on.
+//  - Every movement writes one immutable `Transaction` row in the SAME database
+//    transaction as the balance changes. Balances are a cache of the ledger.
+//  - Integers only. No floats anywhere near money.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ───────────────────────── Enums ─────────────────────────
+
+enum Role {
+  VIEWER
+  CREATOR
+  MODERATOR
+  ADMIN
+}
+
+enum ListingCategory {
+  W4M
+  M4W
+  M4M
+  W4W
+  T4M
+}
+
+enum ModerationStatus {
+  PENDING_REVIEW
+  APPROVED
+  REJECTED
+}
+
+enum DepositProvider {
+  NOWPAYMENTS_USDC
+  CCBILL
+  SEGPAY
+}
+
+enum DepositStatus {
+  PENDING
+  CONFIRMED
+  FAILED
+  EXPIRED
+}
+
+enum TransactionType {
+  CREDIT_PURCHASE
+  AD_BUMP
+  CHAT_MESSAGE
+  PPV_UNLOCK
+  TIP
+  PAYOUT
+}
+
+enum PayoutStatus {
+  PENDING
+  APPROVED
+  PAID
+  REJECTED
+}
+
+enum PayoutMethod {
+  USDC_WALLET
+  BANK_ACH
+  WIRE
+}
+
+// ───────────────────────── Platform settings ─────────────────────────
+
+/// Singleton row (id = "default"). Editable by ADMIN without a deploy.
+model PlatformSetting {
+  id                        String   @id @default("default")
+  /// Commission taken from creator spend, percent of gross credits.
+  defaultPlatformFeePercent Int      @default(20)
+  /// Credits a viewer pays to bump a listing to the top of its city feed.
+  adBumpCostCredits         Int      @default(20)
+  /// Listings expire this many days after creation (or last bump).
+  listingLifetimeDays       Int      @default(30)
+  /// Smallest payout a creator may request.
+  minPayoutCents            Int      @default(2500)
+  updatedAt                 DateTime @updatedAt
+}
+
+/// What a viewer can buy. Bonus tiers are expressed by credits > price*10/100.
+model CreditPackage {
+  id            String   @id @default(cuid())
+  name          String
+  priceUsdCents Int
+  credits       Int
+  isActive      Boolean  @default(true)
+  sortOrder     Int      @default(0)
+  createdAt     DateTime @default(now())
+
+  invoices DepositInvoice[]
+}
+
+// ───────────────────────── Users ─────────────────────────
+
+model User {
+  id           String @id @default(cuid())
+  email        String @unique
+  passwordHash String
+  displayName  String
+  role         Role   @default(VIEWER)
+
+  // 18+ / identity. KYC itself lives with the provider; we keep only the reference.
+  isVerified18Plus Boolean @default(false)
+  kycProviderRef   String?
+
+  // Presence (written by the realtime server, read by the feeds)
+  isOnline   Boolean   @default(false)
+  lastSeenAt DateTime?
+
+  /// Viewer spendable balance, in credits.
+  creditBalance        Int @default(0)
+  /// Creator withdrawable balance, in cents, after the platform's cut.
+  creatorEarningsCents Int @default(0)
+  /// Credits a viewer pays this creator per chat message (0 = not set).
+  chatRateCredits      Int @default(0)
+  /// Overrides PlatformSetting.defaultPlatformFeePercent for this creator.
+  customPlatformFeePercent Int?
+
+  cityId    String?
+  city      City?    @relation(fields: [cityId], references: [id])
+  bio       String?
+  avatarKey String? // MinIO object key
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  listings              Listing[]
+  moderatedListings     Listing[]        @relation("ListingModerator")
+  viewerConversations   Conversation[]   @relation("ConversationViewer")
+  creatorConversations  Conversation[]   @relation("ConversationCreator")
+  sentMessages          Message[]
+  depositInvoices       DepositInvoice[]
+  paidTransactions      Transaction[]    @relation("TransactionPayer")
+  receivedTransactions  Transaction[]    @relation("TransactionPayee")
+  payoutRequests        PayoutRequest[]  @relation("PayoutCreator")
+  reviewedPayoutRequests PayoutRequest[] @relation("PayoutReviewer")
+
+  @@index([role])
+  @@index([isOnline, role])
+}
+
+// ───────────────────────── Locations ─────────────────────────
+
+model Country {
+  id      String   @id @default(cuid())
+  name    String
+  code    String   @unique // ISO 3166-1 alpha-2
+  slug    String   @unique
+  regions Region[]
+}
+
+model Region {
+  id        String @id @default(cuid())
+  name      String
+  code      String // e.g. "TX"
+  slug      String
+  countryId String
+  country   Country @relation(fields: [countryId], references: [id], onDelete: Cascade)
+  cities    City[]
+
+  @@unique([countryId, slug])
+}
+
+model City {
+  id       String @id @default(cuid())
+  name     String
+  slug     String
+  regionId String
+  region   Region @relation(fields: [regionId], references: [id], onDelete: Cascade)
+
+  listings Listing[]
+  users    User[]
+
+  @@unique([regionId, slug])
+}
+
+// ───────────────────────── Classifieds ─────────────────────────
+
+model Listing {
+  id       String          @id @default(cuid())
+  userId   String
+  user     User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  cityId   String
+  city     City            @relation(fields: [cityId], references: [id])
+  category ListingCategory
+  title    String
+  body     String
+
+  expiresAt        DateTime
+  /// Feed sort key. Set to createdAt on creation, bumped when a viewer pays for AD_BUMP.
+  lastBumpedAt     DateTime @default(now())
+  isAvailableNow   Boolean  @default(false)
+
+  moderationStatus  ModerationStatus @default(PENDING_REVIEW)
+  moderatedById     String?
+  moderatedBy       User?            @relation("ListingModerator", fields: [moderatedById], references: [id])
+  moderatedAt       DateTime?
+  moderationNote    String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  media        ListingMedia[]
+  transactions Transaction[]
+
+  // The city feed query: approved, unexpired, newest bump first.
+  @@index([cityId, moderationStatus, lastBumpedAt(sort: Desc)])
+  @@index([userId])
+  @@index([moderationStatus, createdAt])
+}
+
+model ListingMedia {
+  id        String   @id @default(cuid())
+  listingId String
+  listing   Listing  @relation(fields: [listingId], references: [id], onDelete: Cascade)
+  mediaKey  String // MinIO object key; bucket is private, served by signed URL
+  position  Int      @default(0)
+  createdAt DateTime @default(now())
+
+  @@index([listingId, position])
+}
+
+// ───────────────────────── Paid chat ─────────────────────────
+
+model Conversation {
+  id        String @id @default(cuid())
+  viewerId  String
+  viewer    User   @relation("ConversationViewer", fields: [viewerId], references: [id], onDelete: Cascade)
+  creatorId String
+  creator   User   @relation("ConversationCreator", fields: [creatorId], references: [id], onDelete: Cascade)
+
+  /// True once the viewer has paid whatever the creator's chat unlock requires.
+  isUnlocked    Boolean   @default(false)
+  unlockedAt    DateTime?
+  lastMessageAt DateTime  @default(now())
+  createdAt     DateTime  @default(now())
+
+  messages Message[]
+
+  @@unique([viewerId, creatorId])
+  @@index([creatorId, lastMessageAt(sort: Desc)])
+  @@index([viewerId, lastMessageAt(sort: Desc)])
+}
+
+model Message {
+  id             String       @id @default(cuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  senderId       String
+  sender         User         @relation(fields: [senderId], references: [id])
+
+  text String
+
+  /// MinIO key. For a locked PPV message the API must NOT return a usable URL
+  /// until isUnlocked is true; serve a blurred derivative instead.
+  mediaKey        String?
+  isLockedPPV     Boolean @default(false)
+  ppvPriceCredits Int     @default(0)
+  isUnlocked      Boolean @default(false)
+  /// Credits this message cost its sender / unlocker, for display and audit.
+  creditsCharged  Int     @default(0)
+
+  createdAt DateTime @default(now())
+
+  transactions Transaction[]
+
+  @@index([conversationId, createdAt])
+}
+
+// ───────────────────────── Payments & ledger ─────────────────────────
+
+model DepositInvoice {
+  id         String          @id @default(cuid())
+  userId     String
+  user       User            @relation(fields: [userId], references: [id])
+  packageId  String?
+  package    CreditPackage?  @relation(fields: [packageId], references: [id])
+
+  provider          DepositProvider
+  /// The provider's own id for this payment. Webhooks look the invoice up by this.
+  providerInvoiceId String?
+
+  amountUsdCents Int
+  creditsToAward Int
+  status         DepositStatus @default(PENDING)
+
+  /// Raw webhook body, kept verbatim for disputes and debugging.
+  rawWebhookPayload Json?
+
+  expiresAt   DateTime?
+  confirmedAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  transaction Transaction?
+
+  // A provider id can only ever map to one invoice (nulls are allowed to repeat).
+  @@unique([provider, providerInvoiceId])
+  @@index([userId, createdAt])
+  @@index([status, expiresAt])
+}
+
+/// Immutable ledger. Never update or delete rows; correct with a new row.
+model Transaction {
+  id   String          @id @default(cuid())
+  type TransactionType
+
+  payerId String?
+  payer   User?   @relation("TransactionPayer", fields: [payerId], references: [id])
+  payeeId String?
+  payee   User?   @relation("TransactionPayee", fields: [payeeId], references: [id])
+
+  /// What the payer was charged. gross = platformFee + creatorNet, always.
+  grossCredits       Int
+  platformFeeCredits Int
+  creatorNetCredits  Int
+  /// Real-world value of the gross at 10 cents/credit, for reporting.
+  usdValueCents      Int
+
+  messageId String?
+  message   Message? @relation(fields: [messageId], references: [id])
+  listingId String?
+  listing   Listing? @relation(fields: [listingId], references: [id])
+
+  /// Set for CREDIT_PURCHASE. @unique makes crediting the same deposit twice
+  /// impossible at the database level, even if a webhook is delivered repeatedly.
+  depositInvoiceId String?         @unique
+  depositInvoice   DepositInvoice? @relation(fields: [depositInvoiceId], references: [id])
+
+  payoutRequestId String?        @unique
+  payoutRequest   PayoutRequest? @relation(fields: [payoutRequestId], references: [id])
+
+  createdAt DateTime @default(now())
+
+  @@index([payerId, createdAt])
+  @@index([payeeId, createdAt])
+  @@index([type, createdAt])
+}
+
+model PayoutRequest {
+  id        String @id @default(cuid())
+  creatorId String
+  creator   User   @relation("PayoutCreator", fields: [creatorId], references: [id])
+
+  amountCents        Int
+  payoutMethod       PayoutMethod
+  /// Wallet address / bank details. Treat as sensitive: encrypt before storing
+  /// and never log it.
+  destinationDetails String
+
+  /// W-9 (US) or W-8BEN (non-US) on file. Approval must be blocked until true.
+  taxFormVerified Boolean      @default(false)
+  status          PayoutStatus @default(PENDING)
+  adminNotes      String?
+
+  reviewedById String?
+  reviewedBy   User?     @relation("PayoutReviewer", fields: [reviewedById], references: [id])
+  reviewedAt   DateTime?
+  /// On-chain tx hash or bank reference once PAID.
+  paymentReference String?
+  paidAt           DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  transaction Transaction?
+
+  @@index([creatorId, createdAt])
+  @@index([status, createdAt])
+}
